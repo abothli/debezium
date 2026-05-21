@@ -107,6 +107,7 @@ public abstract class BinlogStreamingChangeEventSource<P extends BinlogPartition
 
     private static final String KEEPALIVE_THREAD_NAME = "blc-keepalive";
     private static final String SET_STATEMENT_REGEX = "SET STATEMENT .* FOR";
+    private static final int STALE_CONNECTION_CHECK_MULTIPLIER = 3;
 
     private final BinaryLogClient client;
     private final BinlogStreamingChangeEventSourceMetrics<?, P> metrics;
@@ -327,6 +328,28 @@ public abstract class BinlogStreamingChangeEventSource<P extends BinlogPartition
             while (context.isRunning()) {
                 Thread.sleep(100);
                 waitWhenStreamingPaused(context);
+
+                // DBZ-9755: Detect stale connections where TCP remains ESTABLISHED but MySQL session is dead.
+                // If keepAlive is enabled and no events have been received for a prolonged period,
+                // the connection is likely in a stale state. In this case, we fail the task so that
+                // Kafka Connect can restart it and re-establish a fresh connection.
+                if (client.isKeepAlive() && client.isConnected()) {
+                    long millisSinceLastEvent = metrics.getMilliSecondsSinceLastEvent();
+                    long keepAliveInterval = connectorConfig.getConfig().getLong(BinlogConnectorConfig.KEEP_ALIVE_INTERVAL_MS);
+                    long staleThreshold = keepAliveInterval * STALE_CONNECTION_CHECK_MULTIPLIER;
+                    if (millisSinceLastEvent > staleThreshold && millisSinceLastEvent > 0) {
+                        LOGGER.warn("No binlog events received for {} ms (threshold: {} ms). "
+                                + "Connection may be stale (DBZ-9755). Triggering task failure to force reconnection.",
+                                millisSinceLastEvent, staleThreshold);
+                        errorHandler.setProducerThrowable(new DebeziumException(
+                                String.format("Stale binlog connection detected: no events received for %d ms "
+                                        + "(keepAliveInterval=%d ms, threshold=%d ms). "
+                                        + "The TCP connection may remain ESTABLISHED while the MySQL session is dead. "
+                                        + "See https://github.com/debezium/dbz/issues/1474",
+                                        millisSinceLastEvent, keepAliveInterval, staleThreshold)));
+                        break;
+                    }
+                }
             }
         }
         finally {
